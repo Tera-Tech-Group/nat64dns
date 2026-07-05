@@ -83,31 +83,35 @@ impl Nat64DnsHandler {
 		let e =
 			Nat64DnsError::ResolverError(format!("Could not resolve nat64 query: {qname}").into());
 
-		let qname_ascii = qname.as_name().to_ascii();
-		let qname_clean = qname_ascii.strip_suffix(nat64_tld).ok_or(e.clone())?;
-		let mut iter = qname_clean.split('.');
-		let ip_field = iter.next().ok_or(e.clone())?;
-		let customer_id: u16 = iter
-			.next()
-			.ok_or(e.clone())?
-			.to_lowercase()
-			.strip_prefix('t')
-			.ok_or(e.clone())?
-			.parse()
-			.unwrap_or(0);
-		let site_field = iter.next().unwrap_or("0");
-		if iter.next().is_some() {
+		let qname_ascii = qname.as_name().to_ascii().to_ascii_lowercase();
+		let qname_clean = qname_ascii.trim_end_matches('.');
+		let nat64_suffix = nat64_tld.trim_end_matches('.').to_ascii_lowercase();
+		let content = qname_clean
+			.strip_suffix(&nat64_suffix)
+			.and_then(|name| name.strip_suffix('.'))
+			.ok_or(e.clone())?;
+
+		let mut parts = content.split('.');
+		let ip_field = parts.next().ok_or(e.clone())?;
+		let second = parts.next().ok_or(e.clone())?;
+		let (site_id_str, customer_id_str) = match (parts.next(), parts.next()) {
+			(None, None) => ("0", second),
+			(Some(customer), None) => (second, customer),
+			_ => return Err(e.clone()),
+		};
+
+		let customer_id_str = customer_id_str.strip_prefix('t').unwrap_or(customer_id_str);
+		let customer_id = u32::from_str_radix(customer_id_str, 16).map_err(|_| e.clone())?;
+		if customer_id > 0xFF_FFFF {
 			return Err(e.clone());
 		}
-		let ipv4: Ipv4Addr = ip_field.replace('-', ".").parse()?;
-		let site_id: u8 = site_field.parse().unwrap_or(0);
 
-		let ipv6: Ipv6Addr = ((prefix.to_bits())
-			| ((0 as u128) << 56) // Reserved 8 bit field
-			| ((customer_id as u128) << 40)
-			| ((site_id as u128) << 32)
-			| ipv4.to_ipv6_compatible().to_bits())
-		.into();
+		let site_id = u8::from_str_radix(site_id_str, 16).map_err(|_| e.clone())?;
+		let ipv4: Ipv4Addr = ip_field.replace('-', ".").parse().map_err(|_| e.clone())?;
+
+		let constructed_suffix =
+			((customer_id as u128) << 40) | ((site_id as u128) << 32) | u32::from(ipv4) as u128;
+		let ipv6: Ipv6Addr = (prefix.to_bits() | constructed_suffix).into();
 		let answers = vec![aaaa_record(qname.into_name(), ipv6, 5)];
 
 		Ok(answers)
@@ -270,28 +274,68 @@ impl RequestHandler for Nat64DnsHandler {
 #[cfg(test)]
 pub mod tests {
 	use super::*;
-	#[tokio::test]
-	async fn test_custom_nam_resolver() {
-		let resolver = Resolver::builder_tokio().unwrap().build().unwrap();
 
-		let handler = Nat64DnsHandler {
-			resolver: resolver,
+	fn test_handler() -> Nat64DnsHandler {
+		Nat64DnsHandler {
+			resolver: Resolver::builder_tokio().unwrap().build().unwrap(),
 			nat64_local_prefix: "64:ff9b:1:0:10:500::".parse().ok(),
 			nat64_base_prefix: "64:ff9b:1::".parse().unwrap(),
 			nat64_tld: "bat64.".into(),
-		};
-		let qname = Name::from_labels(vec!["10-0-0-0", "t1000", "bat64"]).unwrap();
-		match handler.lookup_ip(qname, RecordType::AAAA).await {
-			Ok(results) => {
-				for result in results.iter() {
-					println!("{result}");
-					assert_eq!(
-						result.to_string(),
-						"10-0-0-0.t1000.bat64. 5 IN AAAA 64:ff9b:1:0:3:e800:a00:0",
-					)
-				}
-			}
-			Err(e) => panic!("{e}"),
 		}
+	}
+
+	fn name(labels: Vec<&str>) -> Name {
+		Name::from_labels(labels).unwrap()
+	}
+
+	fn assert_single_aaaa(records: &[Record], expected_ip: Ipv6Addr) {
+		assert_eq!(records.len(), 1);
+		assert_eq!(records[0].ttl, 5);
+		match &records[0].data {
+			RData::AAAA(AAAA(ip)) => assert_eq!(*ip, expected_ip),
+			other => panic!("expected AAAA record, got {other:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn custom_name_resolver_handles_customer_without_site_id() {
+		let qname = name(vec!["10-0-0-0", "t1000", "bat64"]);
+		let records = test_handler()
+			.lookup_ip(qname, RecordType::AAAA)
+			.await
+			.unwrap();
+
+		assert_single_aaaa(&records, "64:ff9b:1:0:10:0:a00:0".parse().unwrap());
+	}
+
+	#[test]
+	fn custom_name_resolver_handles_site_id_and_plain_customer_id() {
+		let handler = test_handler();
+		let qname = name(vec!["192-0-2-33", "a", "123456", "bat64"])
+			.try_into_nat64_qname("bat64.")
+			.unwrap();
+		let records = handler.resolve_custom_nat64_name(qname).unwrap();
+
+		assert_single_aaaa(&records, "64:ff9b:1:0:1234:560a:c000:221".parse().unwrap());
+	}
+
+	#[test]
+	fn nat64_qname_rejects_other_tlds_before_custom_resolution() {
+		let result = name(vec!["10-0-0-0", "t1000", "example"]).try_into_nat64_qname("bat64.");
+
+		assert!(
+			matches!(result, Err(Nat64DnsError::NotNat64Tld(tld)) if tld.as_ref() == "example.")
+		);
+	}
+
+	#[test]
+	fn custom_name_resolver_rejects_customer_ids_that_do_not_fit() {
+		let handler = test_handler();
+		let qname = name(vec!["10-0-0-0", "1000000", "bat64"])
+			.try_into_nat64_qname("bat64.")
+			.unwrap();
+		let err = handler.resolve_custom_nat64_name(qname).unwrap_err();
+
+		assert!(matches!(err, Nat64DnsError::ResolverError(_)));
 	}
 }

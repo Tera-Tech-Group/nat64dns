@@ -127,8 +127,6 @@ async fn load_nat64_prefix(path: &Path) -> Option<Ipv6Addr> {
 		return None;
 	};
 
-	// If your config file might include a subnet mask like "/96",
-	// you may also need to split by '/' to get just the IP address:
 	let ip_str_clean = ip_str.split('/').next().unwrap_or(ip_str);
 
 	let Ok(prefix) = Ipv6Addr::from_str(ip_str_clean) else {
@@ -138,4 +136,57 @@ async fn load_nat64_prefix(path: &Path) -> Option<Ipv6Addr> {
 		return None;
 	};
 	Some(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	fn temp_config_path(test_name: &str) -> PathBuf {
+		let nanos = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		std::env::temp_dir().join(format!(
+			"nat64dns-{test_name}-{}-{nanos}.conf",
+			std::process::id()
+		))
+	}
+
+	#[tokio::test]
+	async fn load_nat64_prefix_reads_tayga_prefix_and_ignores_other_directives() {
+		let path = temp_config_path("tayga-prefix");
+		tokio::fs::write(
+			&path,
+			concat!(
+				"tun-device nat64\n",
+				"ipv4-addr 172.16.64.1\n",
+				"prefix 64:ff9b:1:0:10:500::/96\n",
+				"wkpf-strict no\n",
+				"dynamic-pool 172.16.64.0/24\n",
+			),
+		)
+		.await
+		.unwrap();
+
+		let prefix = load_nat64_prefix(&path).await;
+		let _ = tokio::fs::remove_file(path).await;
+
+		assert_eq!(prefix, Some("64:ff9b:1:0:10:500::".parse().unwrap()));
+	}
+
+	#[tokio::test]
+	async fn load_nat64_prefix_returns_none_for_missing_or_malformed_prefix() {
+		let missing_path = temp_config_path("missing");
+		assert_eq!(load_nat64_prefix(&missing_path).await, None);
+
+		let malformed_path = temp_config_path("malformed");
+		tokio::fs::write(&malformed_path, "prefix\n").await.unwrap();
+
+		let prefix = load_nat64_prefix(&malformed_path).await;
+		let _ = tokio::fs::remove_file(malformed_path).await;
+
+		assert_eq!(prefix, None);
+	}
 }
