@@ -1,0 +1,11 @@
+[package]
+name = "nat64dns"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1.89"
+clap = { version = "4.6.1", features = ["derive"] }
+get_if_addrs = "0.5.3"
+hickory-server = { version = "0.26.1", features = ["resolver"] }
+tokio = { version = "1.52.3", features = ["full"] }
