@@ -37,6 +37,8 @@ rpm:
     BuildRequires:  cargo
     BuildRequires:  rust
     BuildRequires:  gcc
+    BuildRequires:  systemd-rpm-macros
+    %{?systemd_requires}
 
     %description
     NAT64 DNS helper.
@@ -49,9 +51,20 @@ rpm:
 
     %install
     install -Dpm 0755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
+    install -Dpm 0644 systemd/%{name}.service %{buildroot}%{_unitdir}/%{name}.service
+
+    %post
+    %systemd_post %{name}.service
+
+    %preun
+    %systemd_preun %{name}.service
+
+    %postun
+    %systemd_postun_with_restart %{name}.service
 
     %files
     %{_bindir}/%{name}
+    %{_unitdir}/%{name}.service
 
     %changelog
     * Sun Jul 05 2026 nat64dns local build <local> - {{version}}-{{release}}
