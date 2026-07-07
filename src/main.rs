@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 mod error;
 mod request_handler;
 use error::Nat64DnsError;
-use request_handler::Nat64DnsHandler;
+use request_handler::{Nat64DnsHandler, normalize_nat64_tld};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
@@ -22,7 +22,7 @@ struct Args {
 		id = "listening port",
 		short = 'p',
 		long = "port",
-		default_value = "53"
+		default_value = "5354"
 	)]
 	port: u16,
 	#[arg(long = "prefix", default_value = "64:ff9b:1::")]
@@ -43,31 +43,37 @@ async fn main() -> Result<(), Nat64DnsError> {
 	let resolver = Resolver::builder_tokio().unwrap().build().unwrap();
 
 	let handler = Nat64DnsHandler {
-		resolver: resolver,
+		resolver,
 		nat64_local_prefix: load_nat64_prefix(&args.nat64_prefix_file).await,
 		nat64_base_prefix: args.base_prefix,
-		nat64_tld: (args.nat64_tld + ".").into(),
+		nat64_tld: normalize_nat64_tld(&args.nat64_tld).into(),
 	};
 
 	let mut server = Server::new(handler);
 
 	let listen_ips = get_interface_ipv6_addrs(&args.interface)?;
 	if listen_ips.is_empty() {
-		eprintln!("No IPv6 addresses found on {}. Exiting.", &args.interface);
-		return Ok(());
+		return Err(Nat64DnsError::NoListenAddresses(args.interface.into()));
 	}
+
+	let mut bound_sockets = 0;
 	for ip in listen_ips.into_iter() {
 		let socket = SocketAddrV6::new(ip, args.port, 0, 0);
 		match UdpSocket::bind(socket).await {
 			Ok(socket) => {
 				server.register_socket(socket);
+				bound_sockets += 1;
 			}
 			Err(err) => {
 				eprintln!("Failed to bind {ip}: {err}");
 			}
 		}
 	}
-	println!("DNS Server is running.");
+	if bound_sockets == 0 {
+		return Err(Nat64DnsError::NoBoundSockets(args.interface.into()));
+	}
+
+	println!("DNS Server is running on {bound_sockets} socket(s).");
 	server.block_until_done().await?;
 
 	Ok(())
@@ -85,6 +91,13 @@ fn get_interface_ipv6_addrs(iface_name: &str) -> Result<Vec<Ipv6Addr>, Nat64DnsE
 		found_iface = true;
 
 		if let IfAddr::V6(v6) = iface.addr {
+			if is_link_local_ipv6(v6.ip) {
+				eprintln!(
+					"Skipping link-local IPv6 address {ip} on {iface_name}; binding it requires a scope ID not provided by get_if_addrs",
+					ip = v6.ip
+				);
+				continue;
+			}
 			ips.push(v6.ip);
 		}
 	}
@@ -94,6 +107,10 @@ fn get_interface_ipv6_addrs(iface_name: &str) -> Result<Vec<Ipv6Addr>, Nat64DnsE
 	}
 
 	Ok(ips)
+}
+
+fn is_link_local_ipv6(ip: Ipv6Addr) -> bool {
+	(ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
 async fn load_nat64_prefix(path: &Path) -> Option<Ipv6Addr> {
@@ -152,6 +169,14 @@ mod tests {
 			"nat64dns-{test_name}-{}-{nanos}.conf",
 			std::process::id()
 		))
+	}
+
+	#[test]
+	fn link_local_ipv6_detection_matches_fe80_prefix() {
+		assert!(is_link_local_ipv6("fe80::1".parse().unwrap()));
+		assert!(is_link_local_ipv6("febf::1".parse().unwrap()));
+		assert!(!is_link_local_ipv6("fec0::1".parse().unwrap()));
+		assert!(!is_link_local_ipv6("2001:db8::1".parse().unwrap()));
 	}
 
 	#[tokio::test]

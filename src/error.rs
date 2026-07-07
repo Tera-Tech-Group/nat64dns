@@ -10,7 +10,8 @@ pub enum Nat64DnsError {
 	ParseAddrError(std::net::AddrParseError),
 	StdIoError(Arc<std::io::Error>),
 	NotNat64Tld(Arc<str>),
-	NoLocalPrefix,
+	NoListenAddresses(Arc<str>),
+	NoBoundSockets(Arc<str>),
 	EmptyError,
 }
 impl Error for Nat64DnsError {}
@@ -38,7 +39,12 @@ impl Display for Nat64DnsError {
 			Self::ParseAddrError(e) => write!(f, "Failed to parse IP address: {e}"),
 			Self::StdIoError(e) => write!(f, "I/O error: {e}"),
 			Self::NotNat64Tld(e) => write!(f, "The top-level domain {e} is not a valid NAT64 TLD"),
-			Self::NoLocalPrefix => f.write_str("NAT64 prefix is not configured"),
+			Self::NoListenAddresses(iface) => {
+				write!(f, "No IPv6 listen addresses found on {iface}")
+			}
+			Self::NoBoundSockets(iface) => {
+				write!(f, "Failed to bind any IPv6 listen sockets on {iface}")
+			}
 			Self::EmptyError => f.write_str("No DNS records found for the query"),
 		}
 	}

@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use std::fmt::Display;
 
 use hickory_server::{
-	net::runtime::{Time, TokioRuntimeProvider},
+	net::{
+		DnsError, NetError,
+		runtime::{Time, TokioRuntimeProvider},
+	},
 	proto::{
 		op::{Header, HeaderCounts, Metadata, ResponseCode},
 		rr::{Name, RData, Record, RecordType, rdata::AAAA},
@@ -18,12 +21,19 @@ use std::{
 
 use crate::error::Nat64DnsError;
 
+#[derive(Debug)]
+enum LookupOutcome {
+	Records(Vec<Record>),
+	ResponseCode(ResponseCode),
+}
+
 #[derive(Clone)]
 struct Nat64Qname(Name, Arc<str>);
 
 impl Nat64Qname {
 	fn new(name: Name, dns64prefix: &str) -> Result<Self, Nat64DnsError> {
-		let tld = name.trim_to(1).to_ascii();
+		let tld = name.trim_to(1).to_ascii().to_ascii_lowercase();
+		let dns64prefix = normalize_nat64_tld(dns64prefix);
 		match tld {
 			tld if tld == dns64prefix => Ok(Self(name, dns64prefix.into())),
 			_ => Err(Nat64DnsError::NotNat64Tld(tld.into())),
@@ -70,6 +80,11 @@ pub struct Nat64DnsHandler {
 	pub nat64_base_prefix: Ipv6Addr,
 	pub nat64_tld: Arc<str>,
 }
+
+pub fn normalize_nat64_tld(tld: &str) -> String {
+	let trimmed = tld.trim().trim_end_matches('.').to_ascii_lowercase();
+	format!("{trimmed}.")
+}
 impl Nat64DnsHandler {
 	fn resolve_custom_nat64_name(
 		self: &Self,
@@ -111,32 +126,46 @@ impl Nat64DnsHandler {
 
 		let constructed_suffix =
 			((customer_id as u128) << 40) | ((site_id as u128) << 32) | u32::from(ipv4) as u128;
-		let ipv6: Ipv6Addr = (prefix.to_bits() | constructed_suffix).into();
+		let ipv6 = with_suffix_bits(prefix, constructed_suffix, 64);
 		let answers = vec![aaaa_record(qname.into_name(), ipv6, 5)];
 
 		Ok(answers)
 	}
-	async fn resolve_upstream_dns64(&self, qname: Name) -> Result<Vec<Record>, Nat64DnsError> {
-		match self.nat64_local_prefix {
-			Some(prefix) => {
-				let lookup = self.resolver.lookup(qname.clone(), RecordType::A).await?;
+	async fn resolve_upstream_aaaa_or_dns64(
+		&self,
+		qname: Name,
+	) -> Result<LookupOutcome, Nat64DnsError> {
+		match self.lookup(qname.clone(), RecordType::AAAA).await? {
+			LookupOutcome::Records(records) if !records.is_empty() => {
+				Ok(LookupOutcome::Records(records))
+			}
+			LookupOutcome::Records(_) => self.resolve_upstream_dns64(qname).await,
+			response_code @ LookupOutcome::ResponseCode(_) => Ok(response_code),
+		}
+	}
 
-				let synthesized = lookup
-					.answers()
+	async fn resolve_upstream_dns64(&self, qname: Name) -> Result<LookupOutcome, Nat64DnsError> {
+		let Some(prefix) = self.nat64_local_prefix else {
+			return Ok(LookupOutcome::Records(Vec::new()));
+		};
+
+		match self.lookup(qname.clone(), RecordType::A).await? {
+			LookupOutcome::Records(records) => {
+				let synthesized = records
 					.iter()
 					.filter_map(|record| match &record.data {
 						RData::A(ipv4) => Some(aaaa_record(
 							qname.clone(),
-							Ipv6Addr::from(prefix.to_bits() | u32::from(ipv4.0) as u128),
+							with_suffix_bits(prefix, u32::from(ipv4.0) as u128, 32),
 							record.ttl,
 						)),
 						_ => None,
 					})
 					.collect();
 
-				Ok(synthesized)
+				Ok(LookupOutcome::Records(synthesized))
 			}
-			None => Err(Nat64DnsError::NoLocalPrefix),
+			response_code @ LookupOutcome::ResponseCode(_) => Ok(response_code),
 		}
 	}
 	fn fallback_response_info(request: &Request, response_code: ResponseCode) -> ResponseInfo {
@@ -168,31 +197,55 @@ impl Nat64DnsHandler {
 			}
 		}
 	}
-	async fn lookup_ip(&self, name: Name, qtype: RecordType) -> Result<Vec<Record>, Nat64DnsError> {
+	async fn lookup_ip(
+		&self,
+		name: Name,
+		qtype: RecordType,
+	) -> Result<LookupOutcome, Nat64DnsError> {
 		match qtype {
-			RecordType::A => Ok(Vec::new()),
+			RecordType::A => Ok(LookupOutcome::Records(Vec::new())),
 			RecordType::AAAA => match name.clone().try_into_nat64_qname(self.nat64_tld.as_ref()) {
-				Ok(name) => self.resolve_custom_nat64_name(name),
-				Err(_) => self.resolve_upstream_dns64(name).await,
+				Ok(name) => self
+					.resolve_custom_nat64_name(name)
+					.map(LookupOutcome::Records),
+				Err(_) => self.resolve_upstream_aaaa_or_dns64(name).await,
 			},
 			_ => Err(Nat64DnsError::EmptyError),
 		}
 	}
 
-	async fn lookup(
-		&self,
-		name: Name,
-		qtype: RecordType,
-	) -> Result<Vec<Record>, hickory_server::net::NetError> {
+	async fn lookup(&self, name: Name, qtype: RecordType) -> Result<LookupOutcome, Nat64DnsError> {
 		match self.resolver.lookup(name, qtype).await {
-			Ok(result) => Ok(result.answers().into()),
-			Err(err) => Err(err),
+			Ok(result) => Ok(LookupOutcome::Records(result.answers().into())),
+			Err(err) => match response_code_for_lookup_error(&err) {
+				Some(ResponseCode::NoError) => Ok(LookupOutcome::Records(Vec::new())),
+				Some(response_code) => Ok(LookupOutcome::ResponseCode(response_code)),
+				None => Err(err.into()),
+			},
 		}
 	}
 }
 
 fn aaaa_record(name: Name, ip: Ipv6Addr, ttl: u32) -> Record {
 	Record::from_rdata(name, ttl, RData::AAAA(AAAA(ip)))
+}
+
+fn with_suffix_bits(prefix: Ipv6Addr, suffix: u128, suffix_bits: u32) -> Ipv6Addr {
+	debug_assert!(suffix_bits <= 128);
+	let suffix_mask = if suffix_bits == 128 {
+		u128::MAX
+	} else {
+		(1_u128 << suffix_bits) - 1
+	};
+	Ipv6Addr::from((prefix.to_bits() & !suffix_mask) | (suffix & suffix_mask))
+}
+
+fn response_code_for_lookup_error(err: &NetError) -> Option<ResponseCode> {
+	match err {
+		NetError::Dns(DnsError::ResponseCode(response_code)) => Some(*response_code),
+		NetError::Dns(DnsError::NoRecordsFound(no_records)) => Some(no_records.response_code),
+		_ => None,
+	}
 }
 #[async_trait]
 impl RequestHandler for Nat64DnsHandler {
@@ -212,45 +265,36 @@ impl RequestHandler for Nat64DnsHandler {
 				.await;
 		};
 
-		let mut response_records = vec![];
-		match query.query_type() {
+		let lookup_result = match query.query_type() {
 			RecordType::AAAA | RecordType::A => {
-				match self
-					.lookup_ip(query.name().into(), query.query_type())
+				self.lookup_ip(query.name().into(), query.query_type())
 					.await
-				{
-					Ok(records) => response_records.extend(records),
-					Err(e) => {
-						eprintln!(
-							"Error handling {} query for {} from {}: {e}",
-							query.query_type(),
-							query.name(),
-							request.src()
-						);
-						return self
-							.send_error_response(request, response_handle, ResponseCode::ServFail)
-							.await;
-					}
-				}
 			}
-			_ => match self.lookup(query.name().into(), query.query_type()).await {
-				Ok(records) => response_records.extend(records),
-				Err(e) => {
-					eprintln!(
-						"Error handling {} query for {} from {}: {e}",
-						query.query_type(),
-						query.name(),
-						request.src()
-					);
-					return self
-						.send_error_response(request, response_handle, ResponseCode::ServFail)
-						.await;
-				}
-			},
-		}
+			_ => self.lookup(query.name().into(), query.query_type()).await,
+		};
+
+		let response_records = match lookup_result {
+			Ok(LookupOutcome::Records(records)) => records,
+			Ok(LookupOutcome::ResponseCode(response_code)) => {
+				return self
+					.send_error_response(request, response_handle, response_code)
+					.await;
+			}
+			Err(e) => {
+				eprintln!(
+					"Error handling {} query for {} from {}: {e}",
+					query.query_type(),
+					query.name(),
+					request.src()
+				);
+				return self
+					.send_error_response(request, response_handle, ResponseCode::ServFail)
+					.await;
+			}
+		};
 
 		let mut metadata = Metadata::response_from_request(&request.metadata);
-		metadata.authoritative = true;
+		metadata.authoritative = false;
 		metadata.recursion_available = true;
 
 		let response = MessageResponseBuilder::new(&request.queries, request.edns.as_ref()).build(
@@ -288,6 +332,13 @@ pub mod tests {
 		Name::from_labels(labels).unwrap()
 	}
 
+	fn lookup_records(outcome: LookupOutcome) -> Vec<Record> {
+		match outcome {
+			LookupOutcome::Records(records) => records,
+			other => panic!("expected records, got {other:?}"),
+		}
+	}
+
 	fn assert_single_aaaa(records: &[Record], expected_ip: Ipv6Addr) {
 		assert_eq!(records.len(), 1);
 		assert_eq!(records[0].ttl, 5);
@@ -297,13 +348,38 @@ pub mod tests {
 		}
 	}
 
+	#[test]
+	fn normalize_nat64_tld_handles_trailing_dot_and_case() {
+		assert_eq!(normalize_nat64_tld("nat64"), "nat64.");
+		assert_eq!(normalize_nat64_tld("NAT64."), "nat64.");
+	}
+
+	#[test]
+	fn with_suffix_bits_replaces_existing_suffix_bits() {
+		let prefix: Ipv6Addr = "64:ff9b:1:0:ffff:ffff:ffff:ffff".parse().unwrap();
+		assert_eq!(
+			with_suffix_bits(prefix, 0xc000_0221, 32),
+			"64:ff9b:1:0:ffff:ffff:c000:221"
+				.parse::<Ipv6Addr>()
+				.unwrap()
+		);
+		assert_eq!(
+			with_suffix_bits(prefix, 0x1234_560a_c000_0221, 64),
+			"64:ff9b:1:0:1234:560a:c000:221"
+				.parse::<Ipv6Addr>()
+				.unwrap()
+		);
+	}
+
 	#[tokio::test]
 	async fn custom_name_resolver_handles_customer_without_site_id() {
 		let qname = name(vec!["10-0-0-0", "t1000", "bat64"]);
-		let records = test_handler()
-			.lookup_ip(qname, RecordType::AAAA)
-			.await
-			.unwrap();
+		let records = lookup_records(
+			test_handler()
+				.lookup_ip(qname, RecordType::AAAA)
+				.await
+				.unwrap(),
+		);
 
 		assert_single_aaaa(&records, "64:ff9b:1:0:10:0:a00:0".parse().unwrap());
 	}
@@ -326,6 +402,13 @@ pub mod tests {
 		assert!(
 			matches!(result, Err(Nat64DnsError::NotNat64Tld(tld)) if tld.as_ref() == "example.")
 		);
+	}
+
+	#[test]
+	fn nat64_qname_matching_is_case_insensitive() {
+		let result = name(vec!["10-0-0-0", "t1000", "BAT64"]).try_into_nat64_qname("bat64.");
+
+		assert!(result.is_ok());
 	}
 
 	#[test]
