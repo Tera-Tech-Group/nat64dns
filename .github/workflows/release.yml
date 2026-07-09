@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build and release x86_64 RPMs
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+    env:
+      GPG_NAME: ${{ secrets.RPM_GPG_NAME }}
+      RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y \
+            cargo \
+            gcc \
+            git \
+            gnupg2 \
+            just \
+            rpm-build \
+            rpm-sign \
+            rust \
+            systemd-rpm-macros
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Import RPM signing key
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$RPM_GPG_PRIVATE_KEY" ] || [ -z "$GPG_NAME" ] || [ -z "$RPM_GPG_PASSPHRASE" ]; then
+            echo "RPM signing secrets are required: RPM_GPG_PRIVATE_KEY, RPM_GPG_NAME, RPM_GPG_PASSPHRASE" >&2
+            exit 1
+          fi
+
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$RPM_GPG_PRIVATE_KEY" | gpg2 --batch --import
+          printf '5\ny\n' | gpg2 --command-fd 0 --batch --yes --edit-key "$GPG_NAME" trust quit
+          echo 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+          gpgconf --kill gpg-agent
+
+          cat > ~/.rpmmacros <<EOF
+          %_signature gpg
+          %_gpg_name ${GPG_NAME}
+          %__gpg /usr/bin/gpg2
+          %__gpg_sign_cmd %{__gpg} \
+              gpg --batch --no-armor --pinentry-mode loopback \
+              --passphrase \"${RPM_GPG_PASSPHRASE}\" \
+              --digest-algo sha256 --sign --detach-sign \
+              --output %{__signature_filename} %{__plaintext_filename}
+          EOF
+
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+
+      - name: Build and sign RPMs
+        run: just signed
+
+      - name: Collect release artifacts
+        run: |
+          mkdir -p dist
+          find .rpm/RPMS/x86_64 -maxdepth 1 -type f -name '*.rpm' -exec cp {} dist/ \;
+          ls -l dist
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nat64dns-rpms-x86_64
+          path: dist/*.rpm
+          if-no-files-found: error
+
+      - name: Publish GitHub release assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/*.rpm
+          generate_release_notes: true
