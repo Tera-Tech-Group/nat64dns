@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-release:
     name: Build and release x86_64 RPMs
+    environment:
+      name: release
     runs-on: ubuntu-latest
     container:
       image: fedora:44
