@@ -39,8 +39,8 @@ jobs:
         env:
           RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
         run: |
-          if [ -z "$RPM_GPG_PRIVATE_KEY" ] || [ -z "$GPG_NAME" ] || [ -z "$RPM_GPG_PASSPHRASE" ]; then
-            echo "RPM signing secrets are required: RPM_GPG_PRIVATE_KEY, RPM_GPG_NAME, RPM_GPG_PASSPHRASE" >&2
+          if [ -z "$RPM_GPG_PRIVATE_KEY" ] || [ -z "$GPG_NAME" ]; then
+            echo "RPM signing secrets are required: RPM_GPG_PRIVATE_KEY, RPM_GPG_NAME" >&2
             exit 1
           fi
 
@@ -57,7 +57,6 @@ jobs:
           %__gpg /usr/bin/gpg2
           %__gpg_sign_cmd %{__gpg} \
               gpg --batch --no-armor --pinentry-mode loopback \
-              --passphrase \"${RPM_GPG_PASSPHRASE}\" \
               --digest-algo sha256 --sign --detach-sign \
               --output %{__signature_filename} %{__plaintext_filename}
           EOF
