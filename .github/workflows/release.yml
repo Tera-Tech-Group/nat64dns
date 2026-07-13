@@ -65,7 +65,7 @@ jobs:
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
 
       - name: Build and sign RPMs
-        run: just signed
+        run: just rpm
 
       - name: Collect release artifacts
         run: |
